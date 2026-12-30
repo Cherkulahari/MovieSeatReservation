@@ -1,17 +1,39 @@
 const db = require('../config/db');
 
-// --------------------------------------------------
-// Booking configuration
-// --------------------------------------------------
+// =============================================
+// BOOKING CONFIGURATION
+// =============================================
 
 const SEAT_PRICE = 150;
 const DISCOUNT_RATE = 0.15;
 const MIN_SEATS_FOR_DISCOUNT = 4;
 const MAX_SEATS_PER_BOOKING = 6;
 
-// --------------------------------------------------
-// Helper: Get booking details
-// --------------------------------------------------
+// =============================================
+// CUSTOM HTTP ERROR
+// =============================================
+
+class HttpError extends Error {
+    constructor(status, message, extra = {}) {
+        super(message);
+        this.status = status;
+        this.extra = extra;
+    }
+}
+
+// =============================================
+// HELPER: ROLLBACK TRANSACTION
+// =============================================
+
+const rollbackTransaction = async (connection, started) => {
+    if (connection && started) {
+        await connection.rollback();
+    }
+};
+
+// =============================================
+// HELPER: GET BOOKING DETAILS
+// =============================================
 
 const getBookingDetails = async (executor, bookingId) => {
     const [rows] = await executor.execute(
@@ -72,9 +94,9 @@ const getBookingDetails = async (executor, bookingId) => {
     };
 };
 
-// --------------------------------------------------
-// Helper: Find booking using idempotency key
-// --------------------------------------------------
+// =============================================
+// HELPER: FIND EXISTING BOOKING
+// =============================================
 
 const findExistingBooking = async (idempotencyKey) => {
     const [rows] = await db.execute(
@@ -92,29 +114,31 @@ const findExistingBooking = async (idempotencyKey) => {
     return getBookingDetails(db, rows[0].booking_id);
 };
 
-// ==================================================
+// =============================================
 // 1. CREATE BOOKING
-// ==================================================
+// =============================================
 
 const createBooking = async (req, res) => {
     let connection;
     let transactionStarted = false;
 
     const rawKey = req.get('Idempotency-Key');
+
     const idempotencyKey =
         typeof rawKey === 'string' ? rawKey.trim() : '';
 
     try {
+
         // Validate idempotency key
 
         if (!idempotencyKey || idempotencyKey.length > 100) {
-            return res.status(400).json({
-                success: false,
-                message: 'A valid Idempotency-Key header is required.'
-            });
+            throw new HttpError(
+                400,
+                'A valid Idempotency-Key header is required.'
+            );
         }
 
-        // Check for an already processed request
+        // Check previously processed booking
 
         const existingBooking =
             await findExistingBooking(idempotencyKey);
@@ -130,55 +154,52 @@ const createBooking = async (req, res) => {
         // Validate request body
 
         if (!req.body || typeof req.body !== 'object') {
-            return res.status(400).json({
-                success: false,
-                message: 'Request body is required.'
-            });
+            throw new HttpError(400, 'Request body is required.');
         }
 
         const { user_id, movie_id, seat_ids } = req.body;
-
-        if (
-            !Number.isInteger(Number(user_id)) ||
-            Number(user_id) <= 0 ||
-            !Number.isInteger(Number(movie_id)) ||
-            Number(movie_id) <= 0 ||
-            !Array.isArray(seat_ids)
-        ) {
-            return res.status(400).json({
-                success: false,
-                message: 'Valid user_id, movie_id and seat_ids are required.'
-            });
-        }
 
         const userId = Number(user_id);
         const movieId = Number(movie_id);
 
         if (
+            !Number.isSafeInteger(userId) ||
+            userId <= 0 ||
+            !Number.isSafeInteger(movieId) ||
+            movieId <= 0 ||
+            !Array.isArray(seat_ids)
+        ) {
+            throw new HttpError(
+                400,
+                'Valid user_id, movie_id and seat_ids are required.'
+            );
+        }
+
+        if (
             seat_ids.length === 0 ||
             seat_ids.length > MAX_SEATS_PER_BOOKING
         ) {
-            return res.status(400).json({
-                success: false,
-                message: 'You can book between 1 and 6 seats.'
-            });
+            throw new HttpError(
+                400,
+                'You can book between 1 and 6 seats.'
+            );
         }
 
         const validSeatIds = seat_ids.map(Number);
 
         if (
             validSeatIds.some(
-                id => !Number.isInteger(id) || id <= 0
+                id => !Number.isSafeInteger(id) || id <= 0
             ) ||
             new Set(validSeatIds).size !== validSeatIds.length
         ) {
-            return res.status(400).json({
-                success: false,
-                message: 'Seat IDs must be valid and unique.'
-            });
+            throw new HttpError(
+                400,
+                'Seat IDs must be valid and unique.'
+            );
         }
 
-        // Get database connection and begin transaction
+        // Start transaction
 
         connection = await db.getConnection();
 
@@ -195,10 +216,7 @@ const createBooking = async (req, res) => {
         );
 
         if (users.length === 0) {
-            return res.status(404).json({
-                success: false,
-                message: 'User not found.'
-            });
+            throw new HttpError(404, 'User not found.');
         }
 
         // Lock movie row
@@ -212,13 +230,10 @@ const createBooking = async (req, res) => {
         );
 
         if (movies.length === 0) {
-            return res.status(404).json({
-                success: false,
-                message: 'Movie not found.'
-            });
+            throw new HttpError(404, 'Movie not found.');
         }
 
-        // Check showtime using database time
+        // Validate showtime
 
         const [showtimeCheck] = await connection.execute(
             `SELECT (show_time > NOW()) AS booking_allowed
@@ -228,18 +243,23 @@ const createBooking = async (req, res) => {
         );
 
         if (!showtimeCheck[0].booking_allowed) {
-            return res.status(400).json({
-                success: false,
-                message: 'Booking is closed because the movie showtime has started.'
-            });
+            throw new HttpError(
+                400,
+                'Booking is closed because the movie showtime has started.'
+            );
         }
 
         // Lock selected seats
 
-        const placeholders = validSeatIds.map(() => '?').join(',');
+        const placeholders = validSeatIds
+            .map(() => '?')
+            .join(',');
 
         const [seats] = await connection.execute(
-            `SELECT seat_id, seat_number, status
+            `SELECT
+                seat_id,
+                seat_number,
+                status
              FROM seats
              WHERE movie_id = ?
                AND seat_id IN (${placeholders})
@@ -249,10 +269,10 @@ const createBooking = async (req, res) => {
         );
 
         if (seats.length !== validSeatIds.length) {
-            return res.status(400).json({
-                success: false,
-                message: 'One or more selected seats do not belong to this movie.'
-            });
+            throw new HttpError(
+                400,
+                'One or more selected seats do not belong to this movie.'
+            );
         }
 
         const unavailableSeats = seats.filter(
@@ -260,18 +280,21 @@ const createBooking = async (req, res) => {
         );
 
         if (unavailableSeats.length > 0) {
-            return res.status(409).json({
-                success: false,
-                message: 'Some selected seats are already booked.',
-                unavailableSeats: unavailableSeats.map(
-                    seat => seat.seat_number
-                )
-            });
+            throw new HttpError(
+                409,
+                'Some selected seats are already booked.',
+                {
+                    unavailableSeats: unavailableSeats.map(
+                        seat => seat.seat_number
+                    )
+                }
+            );
         }
 
-        // Calculate price on the backend
+        // Calculate booking amount
 
         const totalSeats = seats.length;
+
         const totalAmount = totalSeats * SEAT_PRICE;
 
         const discount =
@@ -284,17 +307,16 @@ const createBooking = async (req, res) => {
         // Insert booking
 
         const [bookingResult] = await connection.execute(
-            `INSERT INTO bookings
-                (
-                    user_id,
-                    total_seats,
-                    total_amount,
-                    discount,
-                    final_amount,
-                    status,
-                    idempotency_key
-                )
-             VALUES (?, ?, ?, ?, ?, 'CONFIRMED', ?)`,
+            `INSERT INTO bookings (
+                user_id,
+                total_seats,
+                total_amount,
+                discount,
+                final_amount,
+                status,
+                idempotency_key
+            )
+            VALUES (?, ?, ?, ?, ?, 'CONFIRMED', ?)`,
             [
                 userId,
                 totalSeats,
@@ -307,18 +329,20 @@ const createBooking = async (req, res) => {
 
         const bookingId = bookingResult.insertId;
 
-        // Insert selected seats into booking_seats
+        // Insert booking seats
 
         for (const seat of seats) {
             await connection.execute(
-                `INSERT INTO booking_seats
-                    (booking_id, seat_id)
-                 VALUES (?, ?)`,
+                `INSERT INTO booking_seats (
+                    booking_id,
+                    seat_id
+                )
+                VALUES (?, ?)`,
                 [bookingId, seat.seat_id]
             );
         }
 
-        // Update seat status
+        // Update seat availability
 
         const [updateResult] = await connection.execute(
             `UPDATE seats
@@ -331,7 +355,7 @@ const createBooking = async (req, res) => {
 
         if (updateResult.affectedRows !== totalSeats) {
             throw new Error(
-                'Seat availability changed during booking. Please retry.'
+                'Seat availability changed during booking.'
             );
         }
 
@@ -359,9 +383,11 @@ const createBooking = async (req, res) => {
 
     } catch (error) {
 
+        // Rollback failed transaction
+
         if (connection && transactionStarted) {
             try {
-                await connection.rollback();
+                await rollbackTransaction(connection, true);
                 transactionStarted = false;
             } catch (rollbackError) {
                 console.error('Rollback failed:', rollbackError);
@@ -383,11 +409,16 @@ const createBooking = async (req, res) => {
                     });
                 }
             } catch (lookupError) {
-                console.error(
-                    'Unable to retrieve existing booking:',
-                    lookupError
-                );
+                console.error('Existing booking lookup failed:', lookupError);
             }
+        }
+
+        if (error instanceof HttpError) {
+            return res.status(error.status).json({
+                success: false,
+                message: error.message,
+                ...error.extra
+            });
         }
 
         console.error('Error creating booking:', error);
@@ -404,15 +435,19 @@ const createBooking = async (req, res) => {
     }
 };
 
-// ==================================================
+// =============================================
 // 2. GET BOOKING BY ID
-// ==================================================
+// =============================================
 
 const getBookingById = async (req, res) => {
     try {
+
         const bookingId = Number(req.params.id);
 
-        if (!Number.isInteger(bookingId) || bookingId <= 0) {
+        if (
+            !Number.isSafeInteger(bookingId) ||
+            bookingId <= 0
+        ) {
             return res.status(400).json({
                 success: false,
                 message: 'Invalid booking ID.'
@@ -434,6 +469,7 @@ const getBookingById = async (req, res) => {
         });
 
     } catch (error) {
+
         console.error('Error retrieving booking:', error);
 
         return res.status(500).json({
@@ -443,22 +479,23 @@ const getBookingById = async (req, res) => {
     }
 };
 
-// ==================================================
+// =============================================
 // 3. CANCEL BOOKING
-// ==================================================
+// =============================================
 
 const cancelBooking = async (req, res) => {
     let connection;
     let transactionStarted = false;
 
     try {
+
         const bookingId = Number(req.params.id);
 
-        if (!Number.isInteger(bookingId) || bookingId <= 0) {
-            return res.status(400).json({
-                success: false,
-                message: 'Invalid booking ID.'
-            });
+        if (
+            !Number.isSafeInteger(bookingId) ||
+            bookingId <= 0
+        ) {
+            throw new HttpError(400, 'Invalid booking ID.');
         }
 
         connection = await db.getConnection();
@@ -477,20 +514,17 @@ const cancelBooking = async (req, res) => {
         );
 
         if (bookings.length === 0) {
-            return res.status(404).json({
-                success: false,
-                message: 'Booking not found.'
-            });
+            throw new HttpError(404, 'Booking not found.');
         }
 
         if (bookings[0].status === 'CANCELLED') {
-            return res.status(409).json({
-                success: false,
-                message: 'This booking has already been cancelled.'
-            });
+            throw new HttpError(
+                409,
+                'This booking has already been cancelled.'
+            );
         }
 
-        // Lock seats belonging to the booking
+        // Lock seats associated with booking
 
         const [seats] = await connection.execute(
             `SELECT s.seat_id
@@ -503,11 +537,15 @@ const cancelBooking = async (req, res) => {
             [bookingId]
         );
 
-        // Release booked seats
+        // Release seats
 
         if (seats.length > 0) {
+
             const seatIds = seats.map(seat => seat.seat_id);
-            const placeholders = seatIds.map(() => '?').join(',');
+
+            const placeholders = seatIds
+                .map(() => '?')
+                .join(',');
 
             await connection.execute(
                 `UPDATE seats
@@ -527,6 +565,8 @@ const cancelBooking = async (req, res) => {
             [bookingId]
         );
 
+        // Commit transaction
+
         await connection.commit();
         transactionStarted = false;
 
@@ -542,11 +582,18 @@ const cancelBooking = async (req, res) => {
 
         if (connection && transactionStarted) {
             try {
-                await connection.rollback();
+                await rollbackTransaction(connection, true);
                 transactionStarted = false;
             } catch (rollbackError) {
                 console.error('Rollback failed:', rollbackError);
             }
+        }
+
+        if (error instanceof HttpError) {
+            return res.status(error.status).json({
+                success: false,
+                message: error.message
+            });
         }
 
         console.error('Error cancelling booking:', error);
@@ -563,20 +610,26 @@ const cancelBooking = async (req, res) => {
     }
 };
 
-// ==================================================
+// =============================================
 // 4. GET ALL BOOKINGS BY USER
-// ==================================================
+// =============================================
 
 const getBookingsByUser = async (req, res) => {
     try {
+
         const userId = Number(req.params.id);
 
-        if (!Number.isInteger(userId) || userId <= 0) {
+        if (
+            !Number.isSafeInteger(userId) ||
+            userId <= 0
+        ) {
             return res.status(400).json({
                 success: false,
                 message: 'Invalid user ID.'
             });
         }
+
+        // Check user
 
         const [users] = await db.execute(
             `SELECT user_id
@@ -591,6 +644,8 @@ const getBookingsByUser = async (req, res) => {
                 message: 'User not found.'
             });
         }
+
+        // Fetch bookings
 
         const [rows] = await db.execute(
             `SELECT
@@ -641,7 +696,9 @@ const getBookingsByUser = async (req, res) => {
 
         const bookings = rows.map(row => ({
             ...row,
-            seats: row.seats ? row.seats.split(',') : []
+            seats: row.seats
+                ? row.seats.split(',')
+                : []
         }));
 
         return res.status(200).json({
@@ -651,6 +708,7 @@ const getBookingsByUser = async (req, res) => {
         });
 
     } catch (error) {
+
         console.error('Error retrieving user bookings:', error);
 
         return res.status(500).json({
@@ -660,9 +718,9 @@ const getBookingsByUser = async (req, res) => {
     }
 };
 
-// --------------------------------------------------
-// EXPORT ALL CONTROLLER FUNCTIONS
-// --------------------------------------------------
+// =============================================
+// EXPORT CONTROLLER FUNCTIONS
+// =============================================
 
 module.exports = {
     createBooking,
